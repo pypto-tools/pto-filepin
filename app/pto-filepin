@@ -1,0 +1,284 @@
+#!/usr/bin/python3 -I
+"""Publish read-only files in a host-managed memory filesystem."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import glob
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+CONFIG = Path(__file__).resolve().parent.parent / "config" / "filepin.json"
+BLOCK = 4 * 1024 * 1024
+
+
+def group_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
+        raise argparse.ArgumentTypeError("use 1-64 letters, digits, underscores or hyphens")
+    return name
+
+
+def caller():
+    if os.geteuid() == 0 and "SUDO_UID" in os.environ:
+        return int(os.environ["SUDO_UID"])
+    return os.getuid()
+
+
+@contextmanager
+def read_as(uid):
+    """Resolve and open source paths with the submitting account's permissions."""
+    if uid == os.geteuid():
+        yield
+        return
+    account = pwd.getpwuid(uid)
+    old_groups = os.getgroups()
+    old_gid = os.getegid()
+    try:
+        os.initgroups(account.pw_name, account.pw_gid)
+        os.setegid(account.pw_gid)
+        os.seteuid(uid)
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(old_gid)
+        os.setgroups(old_groups)
+
+
+def check_store(root):
+    if not root.is_absolute() or not root.is_dir() or root.resolve() != root:
+        raise ValueError(f"configure an existing absolute cache directory: {root}")
+    # The publisher modifies only a tree controlled by the administrator.
+    for directory in (root, *root.parents):
+        info = directory.stat()
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError(f"expected a root-owned directory without group/other write: {directory}")
+    result = subprocess.check_output(
+        ["/usr/bin/findmnt", "-n", "-T", str(root), "-o", "FSTYPE,OPTIONS"], text=True)
+    kind, options = result.split()
+    if kind != "tmpfs" or "noswap" not in options.split(","):
+        raise ValueError(f"{root} requires tmpfs mounted with noswap")
+    if not os.statvfs(root).f_blocks:
+        raise ValueError(f"{root} requires a finite tmpfs size")
+
+
+def capacity(root):
+    info = os.statvfs(root)
+    return dict(limit_bytes=info.f_blocks * info.f_frsize,
+                used_bytes=(info.f_blocks - info.f_bfree) * info.f_frsize,
+                available_bytes=info.f_bavail * info.f_frsize)
+
+
+def identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def walk_error(error):
+    raise error
+
+
+def source_files(patterns):
+    selected = {}
+
+    def add(source, relative):
+        info = source.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"expected a regular file: {source}")
+        previous = selected.get(relative)
+        if previous and previous[1] != identity(info):
+            raise ValueError(f"two source files would publish as {relative}")
+        selected[relative] = (source, identity(info))
+
+    for pattern in patterns:
+        path = Path(pattern)
+        matches = [path] if path.exists() else sorted(map(Path, glob.glob(pattern, recursive=True)))
+        if not matches:
+            raise ValueError(f"no match: {pattern}")
+        for match in matches:
+            if match.is_dir():
+                for directory, dirs, files in os.walk(match, onerror=walk_error):
+                    for name in dirs:
+                        if (Path(directory) / name).is_symlink():
+                            raise ValueError(f"select the linked directory explicitly: {Path(directory) / name}")
+                    for name in files:
+                        source = Path(directory) / name
+                        add(source, source.relative_to(match))
+            else:
+                add(match, Path(match.name))
+    if not selected:
+        raise ValueError("selection contains no files")
+    for relative in selected:
+        for parent in relative.parents:
+            if parent in selected:
+                raise ValueError(f"destination is both a file and a directory: {parent}")
+    return selected
+
+
+def check_user_directory(user):
+    info = user.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError(f"unsafe publication directory: {user}")
+
+
+def ensure_user_directory(root, uid):
+    user = root / str(uid)
+    user.mkdir(mode=0o700, exist_ok=True)
+    check_user_directory(user)
+    if uid:
+        # Root owns all entries. Only this UID may traverse and read its tree.
+        acl = f"u::rwx,u:{uid}:rx,g::---,m::rx,o::---"
+        subprocess.run(["/usr/bin/setfacl", "-k", "--set", acl, str(user)], check=True)
+    else:
+        user.chmod(0o700)
+    return user
+
+
+@contextmanager
+def user_lock(user):
+    # The stable per-user directory serializes mutations without creating lock files.
+    fd = os.open(user, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def discard(path):
+    if path.exists():
+        shutil.rmtree(path)
+
+
+def copy_one(path, expected, dest, uid):
+    dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with dest.open("xb") as output:
+        with read_as(uid):
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as source:
+                if identity(os.fstat(fd)) != expected:
+                    raise ValueError(f"source changed before copy: {path}")
+                remaining = expected[2]
+                while remaining:
+                    data = source.read(min(BLOCK, remaining))
+                    if not data:
+                        raise ValueError(f"unexpected end of file: {path}")
+                    output.write(data)
+                    remaining -= len(data)
+                if source.read(1) or identity(os.fstat(fd)) != expected:
+                    raise ValueError(f"source changed during copy: {path}")
+        os.fchmod(output.fileno(), 0o444)
+
+
+def publish(root, uid, name, patterns):
+    user = ensure_user_directory(root, uid)
+    with user_lock(user):
+        target = user / name
+        if target.exists():
+            raise ValueError(f"already published: {target}; choose a new name or release it")
+        stage = user / (".pending-" + name)
+        discard(stage)  # recover just this group's interrupted copy
+        with read_as(uid):
+            selected = source_files(patterns)
+        block_size = os.statvfs(root).f_frsize
+        required = sum((item[1][2] + block_size - 1) // block_size * block_size
+                       for item in selected.values())
+        available = capacity(root)["available_bytes"]
+        if required > available:
+            raise ValueError(f"insufficient space: need {required}, available {available}, short {required - available} bytes")
+        stage.mkdir(mode=0o700)
+        try:
+            for relative, (path, expected) in selected.items():
+                copy_one(path, expected, stage / relative, uid)
+            with read_as(uid):
+                if source_files(patterns) != selected:
+                    raise ValueError("source changed during publication; retry with stable inputs")
+            stage.chmod(0o755)
+            stage.rename(target)
+        finally:
+            discard(stage)
+    return target
+
+
+def release(root, uid, name):
+    user = root / str(uid)
+    if not user.is_dir():
+        return
+    check_user_directory(user)
+    with user_lock(user):
+        stage = user / (".pending-" + name)
+        discard(stage)
+        target = user / name
+        if target.exists():
+            target.rename(stage)  # no partially deleted group is visible
+            discard(stage)
+
+
+def inventory(root, uid):
+    user = root / str(uid)
+    entries = []
+    if user.is_dir():
+        for group in sorted(user.iterdir()):
+            if group.name.startswith(".") or not group.is_dir():
+                continue
+            try:
+                size = sum(path.stat().st_size for path in group.rglob("*") if path.is_file())
+                if group.exists():
+                    entries.append(dict(name=group.name, path=str(group), bytes=size))
+            except FileNotFoundError:
+                continue  # concurrently released
+    return dict(**capacity(root), groups=entries)
+
+
+def format_size(size):
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.2f} {unit}"
+        value /= 1024
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    pin = commands.add_parser("pin", help="publish a file group and print its path")
+    pin.add_argument("name", type=group_name)
+    pin.add_argument("paths", nargs="*")
+    commands.add_parser("list", help="show this user's groups and filesystem capacity")
+    drop = commands.add_parser("release", help="release this user's group")
+    drop.add_argument("name", type=group_name)
+    args = parser.parse_args()
+    uid = caller()
+    if args.action != "list" and os.geteuid() != 0:
+        # Sudo policy should authorize only the administrator-installed executable.
+        executable = str(Path(__file__).resolve())
+        os.execv("/usr/bin/sudo", ["sudo", "--", executable, *sys.argv[1:]])
+    with CONFIG.open() as stream:
+        config = json.load(stream)
+    root = Path(config["cache_root"])
+    check_store(root)
+    if args.action == "list":
+        result = inventory(root, uid)
+        print(f"Limit {format_size(result['limit_bytes'])}    Used {format_size(result['used_bytes'])}"
+              f"    Available {format_size(result['available_bytes'])}")
+        for group in result["groups"]:
+            print(f"{group['name']}    {format_size(group['bytes'])}    {group['path']}")
+    elif args.action == "release":
+        release(root, uid, args.name)
+    else:
+        paths = args.paths or config.get("groups", {}).get(args.name)
+        if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+            raise ValueError("provide paths or define this group in config/filepin.json")
+        print(publish(root, uid, args.name, paths))
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        sys.exit(f"pto-filepin: {error}")

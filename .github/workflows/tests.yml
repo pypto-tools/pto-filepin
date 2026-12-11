@@ -1,0 +1,19 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests as an ordinary user
+        run: python3 -m unittest discover -s tests -v
+      - name: Install ACL tools
+        run: command -v setfacl || (sudo apt-get update && sudo apt-get install -y acl)
+      - name: CLI and multiuser tests on noswap tmpfs
+        run: sudo tests/smoke.sh strict
